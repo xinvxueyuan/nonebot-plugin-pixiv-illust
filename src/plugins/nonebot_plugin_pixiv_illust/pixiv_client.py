@@ -49,6 +49,25 @@ _AUTH_TTL_SECONDS = 50 * 60  # 留 10 分钟余量，避开「刚好在边界失
 _OK_PAYLOAD_KEYS = ("illust", "illusts", "next_url", "id", "title")
 
 
+def _close_api_session(api: AppPixivAPI) -> None:
+    """关闭 AppPixivAPI 自带的 requests 会话（cloudscraper）。
+
+    ⚠️ pixivpy3 在 `AppPixivAPI.__init__` 里 `cloudscraper.create_scraper()` 建了一个
+    requests.Session；走代理时每条 keep-alive 连接占一个 fd。
+    只把引用丢成 None **不会**关 socket（session 有循环引用，实测 `del` + `gc.collect()`
+    后 fd 仍留着；`requests.close()` 之后才回收）。`_get_api()` 每 `_AUTH_TTL_SECONDS`
+    重建一次 → 每 50 分钟漏 1 个 fd，几天把 `Max open files` 1024 打满 →
+    sqlite "unable to open database file"。
+    """
+    session = getattr(api, "requests", None)
+    if session is None:
+        return
+    try:
+        session.close()
+    except Exception:  # 收尾失败不能影响正常流程
+        logger.debug("关闭旧 pixiv API 会话失败", exc_info=True)
+
+
 def build_api(refresh_token: str, proxy: str) -> AppPixivAPI:
     """构造已鉴权的 AppPixivAPI。
 
@@ -58,7 +77,11 @@ def build_api(refresh_token: str, proxy: str) -> AppPixivAPI:
     if proxy:
         kwargs["proxies"] = {"http": proxy, "https": proxy}
     api = AppPixivAPI(**kwargs)
-    api.auth(refresh_token=refresh_token)
+    try:
+        api.auth(refresh_token=refresh_token)
+    except Exception:
+        _close_api_session(api)  # 鉴权失败也要关会话，别漏 fd
+        raise
     return api
 
 
@@ -261,6 +284,16 @@ class PixivClient:
         # 上次鉴权时刻（monotonic）。pixiv 的 token 1 小时过期，必须自己盯 TTL。
         self._auth_at: float = 0.0
 
+    def _drop_api(self) -> None:
+        """关闭并丢弃缓存的客户端。
+
+        ⚠️ 必须先 `requests.close()` 再丢引用：只置 None 会漏 socket/fd
+        （见 `_close_api_session` 的说明）。
+        """
+        api, self._api = self._api, None
+        if api is not None:
+            _close_api_session(api)
+
     def _get_api(self) -> AppPixivAPI:
         """取已鉴权客户端；**到期主动重建**（见 `_AUTH_TTL_SECONDS` 的实测说明）。
 
@@ -269,13 +302,14 @@ class PixivClient:
         """
         now = time.monotonic()
         if self._api is None or (now - self._auth_at) >= _AUTH_TTL_SECONDS:
+            self._drop_api()
             self._api = build_api(self.refresh_token, self.proxy)
             self._auth_at = time.monotonic()
         return self._api
 
     def _invalidate_api(self) -> None:
         """丢弃缓存的客户端 —— 下次 `_get_api()` 会重新 `auth()` 换新 token。"""
-        self._api = None
+        self._drop_api()
 
     def _call(self, fn: Callable[[], Any]) -> Any:
         """所有 App 接口的统一出口：**错误载荷当失败** + 重试 + 自愈。

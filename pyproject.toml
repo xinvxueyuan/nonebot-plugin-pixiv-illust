@@ -1,6 +1,6 @@
 [project]
 name = "nonebot-plugin-pixiv-illust"
-version = "0.1.0"
+version = "0.1.1"
 description = "pixiv 插画/漫画订阅推送插件：按群订阅画师新作、多页推送、R18 可打码"
 readme = "README.md"
 license = { text = "MIT" }
